@@ -91,13 +91,7 @@ static const struct vm_operations_struct kgsl_gpumem_vm_ops;
  * recently freed and print out a message to that effect
  */
 
-/*
- * kgsl_memfree_purge() scans this whole array under memfree_lock on every
- * allocation, so its size is paid on the hot path while only the pagefault
- * diagnostic reader ever benefits from the depth. Keep enough history to be
- * useful without holding a global spinlock for 512 iterations per allocation.
- */
-#define MEMFREE_ENTRIES 64
+#define MEMFREE_ENTRIES 512
 
 static DEFINE_SPINLOCK(memfree_lock);
 
@@ -932,6 +926,7 @@ static void kgsl_destroy_process_private(struct kref *kref)
 	mutex_unlock(&kgsl_driver.process_mutex);
 
 	put_pid(private->pid);
+	mmdrop(private->mm);
 	idr_destroy(&private->mem_idr);
 	idr_destroy(&private->syncsource_idr);
 
@@ -1004,6 +999,8 @@ static struct kgsl_process_private *kgsl_process_private_new(
 	kref_init(&private->refcount);
 
 	private->pid = cur_pid;
+	private->mm = current->mm;
+	mmgrab(current->mm);
 	get_task_comm(private->comm, current->group_leader);
 
 	spin_lock_init(&private->mem_lock);
@@ -1024,6 +1021,7 @@ static struct kgsl_process_private *kgsl_process_private_new(
 		idr_destroy(&private->mem_idr);
 		idr_destroy(&private->syncsource_idr);
 		put_pid(private->pid);
+		mmdrop(private->mm);
 
 		kfree(private);
 		return ERR_PTR(err);
@@ -4558,8 +4556,10 @@ static void kgsl_gpumem_vm_open(struct vm_area_struct *vma)
 {
 	struct kgsl_mem_entry *entry = vma->vm_private_data;
 
-	if (kgsl_mem_entry_get(entry) == 0)
+	if (kgsl_mem_entry_get(entry) == 0) {
 		vma->vm_private_data = NULL;
+		return;
+	}
 
 	atomic_inc(&entry->map_count);
 }
@@ -4937,6 +4937,9 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 	struct kgsl_mem_entry *entry = NULL;
 	struct kgsl_device *device = dev_priv->device;
 	uint64_t flags;
+
+	if (vma->vm_mm != private->mm)
+		return -EACCES;
 
 	/* Handle leagacy behavior for memstore */
 
